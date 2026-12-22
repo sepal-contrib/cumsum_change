@@ -105,26 +105,27 @@ def main(args_list):
         # get band number index
         idx = [dates.index(date) for date in dates_sorted]
 
-        # update metadata
+        # SEPAL stacks without their own no-data value use 0
+        nodata = 0 if src.nodata is None else src.nodata
+
+        # update metadata, 0 is "no change" in the output
         outmeta = src.meta
-        outmeta.update(count=3, driver="GTiff", dtype="float32")
+        outmeta.update(count=3, driver="GTiff", dtype="float32", nodata=0)
         outmeta.update(blockxsize=256, blockysize=256, tiled=True)
 
         with rio.open(outfile, "w", **outmeta) as dst:
 
             for ij, window in dst.block_windows():
 
-                # read array
-                stack = src.read(window=window)[idx]
+                # read array and subset it by start and enddate
+                stack = src.read(window=window)[idx][date_index_subset]
 
-                # subset stack by start and enddate
+                # leave the missing pixels out of the mean
+                valid = np.isfinite(stack) & (stack != nodata)
                 stack_tf = tf.convert_to_tensor(
-                    np.nan_to_num(stack[date_index_subset]), dtype="float32"
+                    np.where(valid, stack, 0).astype("float32")
                 )
-                mask = tf.convert_to_tensor(
-                    np.isfinite(stack[date_index_subset]).astype("float32"),
-                    dtype="float32",
-                )
+                mask = tf.convert_to_tensor(valid.astype("float32"))
 
                 # calculate mean
                 mean_tf = tf.math.divide_no_nan(
@@ -135,10 +136,8 @@ def main(args_list):
                 # calculate residuals (broadcasting here)
                 residuals = tf.math.subtract(stack_tf, mean_tf)
 
-                # mask original nans of stack and treat them as zeros
-                residuals = tf.where(
-                    tf.math.equal(stack_tf, 0), tf.zeros_like(stack_tf), residuals
-                )
+                # missing pixels don't add to the cumulative sum
+                residuals = tf.where(valid, residuals, tf.zeros_like(stack_tf))
 
                 # get original cumsum caluclation and dates
                 s_diff, argmax = cumsum(residuals, threshold_area)
